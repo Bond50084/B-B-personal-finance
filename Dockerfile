@@ -1,7 +1,6 @@
 # Use an official Python runtime as a parent image.
-# We'll use Python 3.9 as it's a stable version.
-# You can try 3.10 or 3.11 if you prefer, but ensure compatibility with your libraries.
-FROM python:3.9-slim-buster
+# Python 3.12 (gleiche Version wie lokal getestet; 3.9-buster wird nicht mehr gepflegt).
+FROM python:3.12-slim
 
 # Set the working directory in the container to /app.
 # All subsequent commands will be run from this directory inside the container.
@@ -30,4 +29,4 @@ EXPOSE 8080
 # It's recommended over Flask's built-in development server for production.
 # 'app:app' refers to the 'app' Flask instance within the 'app.py' file.
 # '--bind 0.0.0.0:8080' tells Gunicorn to listen on all network interfaces on port 8080.
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--timeout", "120", "app:app"]

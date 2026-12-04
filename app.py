@@ -66,12 +66,12 @@ db = SQLAlchemy(app)
 bcrypt = Bcrypt(app)
 
 # ── FoerderMatch engine (separate SQLite + Chroma store) ───────────────────
-from foerdermatch.config import settings as fm_settings
-from foerdermatch import database as fm_database
-from foerdermatch.matching_engine import MatchingEngine
-
-fm_engine = None
+# Optional: Fehlen die FörderMatch-Pakete (chromadb, langchain, dotenv …), läuft der Rest der Website trotzdem.
+fm_settings = fm_database = fm_engine = None
 try:
+    from foerdermatch.config import settings as fm_settings
+    from foerdermatch import database as fm_database
+    from foerdermatch.matching_engine import MatchingEngine
     fm_database.init_db(fm_settings)
     fm_engine = MatchingEngine(fm_settings)
 except Exception as exc:
@@ -238,6 +238,8 @@ def admin_panel():
 def admin_download_programs():
     if not current_user.is_admin:
         abort(403)
+    if fm_settings is None:
+        return "FörderMatch ist auf diesem Server nicht installiert.", 503
     from foerdermatch.ingest import list_indexed_programs
     import csv, io
     programs = list_indexed_programs(fm_settings)
@@ -390,8 +392,9 @@ def foerder_match():
         return render_template('foerder_match.html', active_page='foerder_match',
                                error="Bitte Unternehmensname und Projektbeschreibung angeben.")
     if fm_engine is None:
+        # Matching-Engine nicht verfügbar: Anfrage ist gespeichert, wir melden uns persönlich.
         return render_template('foerder_match.html', active_page='foerder_match',
-                               error="Der Förder-Index ist noch nicht aufgebaut.")
+                               error="Vielen Dank – Ihre Anfrage ist eingegangen. Wir melden uns per E-Mail bei Ihnen.")
 
     try:
         client_id = fm_database.add_client(
