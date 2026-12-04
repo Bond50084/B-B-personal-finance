@@ -633,6 +633,9 @@ def run():
         median_final_wealth_today_s_power_before_taxes = median_final_wealth / total_inflation_factor
         prob_zero_cash_final = prob_zero_cash[-1]
         prob_ruin_any = float((cash_paths[:, 1:] <= 0).any(axis=1).mean())
+        # Große Pfad-Matrizen (bis 10.000 × Monate) früh freigeben – Plots/PDF brauchen nur die Endwerte.
+        total_paths = total_paths[:, -1:].copy()
+        del cash_paths, port_paths
         percentile_90_wealth = np.percentile(total_paths[:, -1], 10)
         simulation_summary = generate_summary_text(
             median_final_wealth, median_final_wealth_after_taxes, 
@@ -670,7 +673,7 @@ def run():
             'cum_second_person': cum_second_person.tolist(),
             'median_cash': median_cash.tolist(),
             'median_port': median_port.tolist(),
-            # cash_paths/port_paths werden fürs PDF nicht gebraucht – nicht speichern (spart Speicher in /tmp)
+            # Nur die Endvermögen je Lauf speichern (mehr braucht das PDF nicht) – hält die Temp-Datei klein.
             'total_paths': total_paths.tolist(),
             'cum_large_payments': cum_large_payments.tolist(),
             'start_date_str': start_date_str, # Store original parameters
@@ -703,6 +706,13 @@ def run():
         with open(temp_file_path, 'w') as f:
             json.dump(simulation_data, f)
 
+        # Ergebnisdatei der vorherigen Simulation dieses Nutzers löschen (sonst sammeln sie sich in /tmp an)
+        old_file = session.get('simulation_results_file')
+        if old_file and old_file != temp_file_path and os.path.exists(old_file):
+            try:
+                os.remove(old_file)
+            except OSError:
+                pass
         # Store the path to the temporary file in the session
         session['simulation_results_file'] = temp_file_path
         

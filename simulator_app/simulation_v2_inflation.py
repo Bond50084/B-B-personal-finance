@@ -119,59 +119,55 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
         initial_port    = initial_cash * invest_frac
         initial_cash_ac = initial_cash * (1 - invest_frac)
 
-        n_sims = 500  # mehr Läufe = stabilere Perzentile / Risiko-Wahrscheinlichkeiten
-        cash_paths  = np.zeros((n_sims, months+1))
-        port_paths  = np.zeros((n_sims, months+1))
-        total_paths = np.zeros((n_sims, months+1))
-        cash_below_threshold_count = np.zeros(months + 1)
-        cash_zero_count = np.zeros(months + 1)
+        n_sims = 10000  # viele Läufe = stabile Perzentile / Risiko-Wahrscheinlichkeiten (±0,3 %)
 
         income_arr = df['income'].to_numpy()
         expense_arr = df['expenses'].to_numpy()
         large_arr = df['large_payments'].to_numpy()
 
-        def sell_from_portfolio(port_value, cost_basis, needed_net):
-            """Verkauft Depotanteile, um `needed_net` (nach Abgeltungsteuer) zu erlösen.
-            Reicht das Depot nicht, wird alles verkauft. Gibt (Depot, Einstand, Nettoerlös) zurück."""
-            if port_value <= 0 or needed_net <= 0:
-                return port_value, cost_basis, 0.0
-            gain_ratio = max(port_value - cost_basis, 0.0) / port_value
-            net_per_euro = 1 - gain_ratio * capital_gains_tax_rate
-            gross = min(needed_net / net_per_euro, port_value)
-            fraction_sold = gross / port_value
-            return port_value - gross, cost_basis * (1 - fraction_sold), gross * net_per_euro
+        # Alle Läufe gleichzeitig (vektorisiert über die Läufe, Schleife nur über die Monate).
+        # Renditen: Zeile = Lauf, Spalte = Monat (gleiche Zufallsfolge wie früher Lauf für Lauf).
+        sim_returns = np.random.choice(monthly_returns, size=(n_sims, months), p=probs)
 
-        for sim in range(n_sims):
-            cash  = np.zeros(months+1)
-            port  = np.zeros(months+1)
-            cash[0], port[0] = initial_cash_ac, initial_port
-            cost_basis_for_sim = initial_port
-            sim_returns = np.random.choice(monthly_returns, size=months, p=probs)  # alle Monate auf einmal ziehen (schneller)
-            for t_idx in range(1, months+1):
-                port[t_idx] = port[t_idx-1] * (1 + sim_returns[t_idx-1])
-                cash[t_idx] = cash[t_idx-1] + income_arr[t_idx-1] - expense_arr[t_idx-1]
+        cash_paths  = np.zeros((n_sims, months+1))
+        port_paths  = np.zeros((n_sims, months+1))
+        cash_below_threshold_count = np.zeros(months + 1)
+        cash_zero_count = np.zeros(months + 1)
 
-                large_payment_val = large_arr[t_idx-1]
-                if large_payment_val < 0:      # Entnahme geht vom Konto ab
-                    cash[t_idx] += large_payment_val
-                elif large_payment_val > 0:    # Zufluss wird investiert
-                    port[t_idx] += large_payment_val
-                    cost_basis_for_sim += large_payment_val
+        cash = np.full(n_sims, float(initial_cash_ac))
+        port = np.full(n_sims, float(initial_port))
+        cost_basis = np.full(n_sims, float(initial_port))
+        cash_paths[:, 0], port_paths[:, 0] = cash, port
 
-                # Reserve aus dem Depot auffüllen – aber nur, soweit das Depot reicht.
-                if cash[t_idx] < threshold_cash:
-                    port[t_idx], cost_basis_for_sim, proceeds = sell_from_portfolio(
-                        port[t_idx], cost_basis_for_sim, threshold_cash - cash[t_idx])
-                    cash[t_idx] += proceeds
+        for t_idx in range(1, months+1):
+            port = port * (1 + sim_returns[:, t_idx-1])
+            cash = cash + income_arr[t_idx-1] - expense_arr[t_idx-1]
 
-                if cash[t_idx] < threshold_cash - 1e-6:
-                    cash_below_threshold_count[t_idx] += 1
-                if cash[t_idx] <= 0:
-                    cash_zero_count[t_idx] += 1
+            large_payment_val = large_arr[t_idx-1]
+            if large_payment_val < 0:      # Entnahme geht vom Konto ab
+                cash = cash + large_payment_val
+            elif large_payment_val > 0:    # Zufluss wird investiert
+                port = port + large_payment_val
+                cost_basis = cost_basis + large_payment_val
 
-            cash_paths[sim]  = cash
-            port_paths[sim]  = port
-            total_paths[sim] = cash + port
+            # Reserve aus dem Depot auffüllen – aber nur, soweit das Depot reicht (Verkauf nach Abgeltungsteuer).
+            needed = threshold_cash - cash
+            sell = (needed > 0) & (port > 0)
+            if sell.any():
+                safe_port = np.where(port > 0, port, 1.0)
+                gain_ratio = np.where(port > 0, np.maximum(port - cost_basis, 0.0) / safe_port, 0.0)
+                net_per_euro = 1 - gain_ratio * capital_gains_tax_rate
+                gross = np.where(sell, np.minimum(needed / net_per_euro, port), 0.0)
+                fraction_sold = np.where(port > 0, gross / safe_port, 0.0)
+                port = port - gross
+                cost_basis = cost_basis * (1 - fraction_sold)
+                cash = cash + gross * net_per_euro
+
+            cash_below_threshold_count[t_idx] = np.count_nonzero(cash < threshold_cash - 1e-6)
+            cash_zero_count[t_idx] = np.count_nonzero(cash <= 0)
+            cash_paths[:, t_idx], port_paths[:, t_idx] = cash, port
+
+        total_paths = cash_paths + port_paths
 
         # compute median and percentiles
         t = np.arange(months+1)

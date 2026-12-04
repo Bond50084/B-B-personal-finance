@@ -117,7 +117,10 @@ def _chart_png(fig_chart):
                       facecolor=BB_PANEL)
     plt.close(fig_chart)
     buf.seek(0)
-    return mpimg.imread(buf)
+    # 8-Bit-RGB statt mpimg (float32-RGBA): ca. 1/5 des Speichers pro Diagramm
+    from PIL import Image
+    with Image.open(buf) as im:
+        return np.asarray(im.convert('RGB'))
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +160,7 @@ def _summary(pdf, r, page_no, total):
         ("In today's money", _eur(r['median_final_wealth_today_s_power']), 'after tax, adjusted for inflation'),
         ('With 90 % certainty', _eur(r['percentile_90_wealth']), 'at least this final wealth'),
         ('Adverse scenario', _eur(r['percentile_5']), '5th percentile of final wealth'),
-        ('Risk of running out', f'{ruin:.0%}', 'share of paths where cash hits zero',
+        ('Risk of running out', ('< 1%' if 0 < ruin < 0.01 else f'{ruin:.0%}'), 'share of paths where cash hits zero',
          '#E07A6F' if ruin >= 0.10 else ('#E8C07D' if ruin > 0 else '#8FB996')),
     ]
     w, h, gap = 0.40, 0.095, 0.02
@@ -179,7 +182,7 @@ def _summary(pdf, r, page_no, total):
         ('Inflation p.a.', f"{r['inflation_rate']:.1%}"),
         ('Market index', r['selected_market_index']),
         ('Capital gains tax', '25 % on realised gains'),
-        ('Simulated market paths', f"{len(r['total_paths'])}"),
+        ('Simulated market paths', f"{len(r['total_paths']):,}"),
     ]
     y = 0.375
     for label, value in rows:
@@ -236,21 +239,20 @@ def build_pdf_report(output_buffer, r):
     t = arr('t')
     total_paths = arr('total_paths')
 
-    with pg.theme('dark'):
-        figures = {
-            'plot1': pg.generate_plot1(t, arr('median_cash'), arr('median_port'), arr('p5_total'), arr('p80_total'),
-                                       arr('median_total'), r['threshold_cash'], r['plot_params_text']),
-            'plot2': pg.generate_plot2(t, arr('cum_first_person'), arr('cum_second_person'), arr('cum_expense'),
-                                       arr('cum_income'), arr('cum_net'), r['threshold_cash'], r['text_plot_2_params']),
-            'plot3': pg.generate_plot3(df),
-            'plot4': pg.generate_plot4(total_paths, r['median_final_wealth'], r['percentile_5'], r['end_date_str']),
-            'plot5': pg.generate_plot5(t, arr('prob_below_threshold'), arr('prob_zero_cash'), r['threshold_cash']),
-            'plot6': pg.generate_plot6(t, arr('median_cash'), arr('median_port'), arr('median_total')),
-            'plot7': pg.generate_plot7(df),
-            'plot8': pg.generate_plot8(total_paths, r['median_final_wealth'], r['percentile_5'],
-                                       r['percentile_90_wealth'], r['end_date_str']),
-        }
-        images = {k: _chart_png(f) for k, f in figures.items()}
+    # Diagramme einzeln erzeugen und sofort als Bild ablegen (nie alle Figuren gleichzeitig im Speicher)
+    chart_builders = {
+        'plot1': lambda: pg.generate_plot1(t, arr('median_cash'), arr('median_port'), arr('p5_total'), arr('p80_total'),
+                                           arr('median_total'), r['threshold_cash'], r['plot_params_text']),
+        'plot2': lambda: pg.generate_plot2(t, arr('cum_first_person'), arr('cum_second_person'), arr('cum_expense'),
+                                           arr('cum_income'), arr('cum_net'), r['threshold_cash'], r['text_plot_2_params']),
+        'plot3': lambda: pg.generate_plot3(df),
+        'plot4': lambda: pg.generate_plot4(total_paths, r['median_final_wealth'], r['percentile_5'], r['end_date_str']),
+        'plot5': lambda: pg.generate_plot5(t, arr('prob_below_threshold'), arr('prob_zero_cash'), r['threshold_cash']),
+        'plot6': lambda: pg.generate_plot6(t, arr('median_cash'), arr('median_port'), arr('median_total')),
+        'plot7': lambda: pg.generate_plot7(df),
+        'plot8': lambda: pg.generate_plot8(total_paths, r['median_final_wealth'], r['percentile_5'],
+                                           r['percentile_90_wealth'], r['end_date_str']),
+    }
 
     total = 2 + len(CHARTS)
     with plt.rc_context(pg._DARK_RC):
@@ -261,4 +263,7 @@ def build_pdf_report(output_buffer, r):
             _cover(pdf, r)
             _summary(pdf, r, 2, total)
             for i, (key, title, caption) in enumerate(CHARTS, start=1):
-                _chart_page(pdf, title, caption, images[key], i, 2 + i, total)
+                with pg.theme('dark'):
+                    image = _chart_png(chart_builders[key]())
+                _chart_page(pdf, title, caption, image, i, 2 + i, total)
+                del image
