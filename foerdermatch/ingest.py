@@ -512,6 +512,7 @@ def run_ingestion(
     source: str = "mock",
     urls: list[str] | None = None,
     rebuild: bool = False,
+    limit: int | None = None,  # akzeptiert für CLI-Kompatibilität; nutzt nur die EU-Quelle
 ) -> dict:
     """Full ingestion run: load -> normalise -> upsert -> log. Returns stats."""
     try:  # local import to avoid a circular dependency at module load

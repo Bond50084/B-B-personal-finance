@@ -18,26 +18,15 @@ from __future__ import annotations
 import argparse
 import sys
 
-try:  # works both as a package and standalone (python main.py)
-    from . import database
-    from .config import settings
-    from .ingest import (
-        export_programs_csv,
-        export_programs_markdown,
-        list_indexed_programs,
-        run_ingestion,
-    )
-    from .matching_engine import MatchingEngine
-except ImportError:
-    import database
-    from config import settings
-    from ingest import (
-        export_programs_csv,
-        export_programs_markdown,
-        list_indexed_programs,
-        run_ingestion,
-    )
-    from matching_engine import MatchingEngine
+import database
+from config import settings
+from ingest import (
+    export_programs_csv,
+    export_programs_markdown,
+    list_indexed_programs,
+    run_ingestion,
+)
+from matching_engine import MatchingEngine
 
 # ---------------------------------------------------------------------------
 # Demo clients ------------------------------------------------------------------
@@ -136,7 +125,10 @@ def cmd_demo(args: argparse.Namespace) -> None:
 
 
 def cmd_ingest(args: argparse.Namespace) -> None:
-    run_ingestion(settings, source=args.source, urls=args.urls, rebuild=args.rebuild)
+    run_ingestion(
+        settings, source=args.source, urls=args.urls,
+        rebuild=args.rebuild, limit=getattr(args, "limit", None),
+    )
 
 
 def cmd_client(args: argparse.Namespace) -> None:
@@ -233,8 +225,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ingest
     ingest = subparsers.add_parser("ingest", help="Refresh the programme index.")
-    ingest.add_argument("--source", choices=("mock", "live"), default="mock")
+    ingest.add_argument("--source", choices=("mock", "live", "eu"), default="mock")
     ingest.add_argument("--urls", nargs="*", help="Detail-page URLs for --source live.")
+    ingest.add_argument(
+        "--limit", type=int, default=100,
+        help="Max programmes to pull from a registry source like 'eu' (default 100).",
+    )
     ingest.add_argument("--rebuild", action="store_true")
     ingest.set_defaults(func=cmd_ingest)
 

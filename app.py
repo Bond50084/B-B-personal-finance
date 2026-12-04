@@ -17,7 +17,7 @@ import os
 import tempfile # For creating temporary files/directories
 import uuid 
 import pickle # For serializing Python objects
-from flask import Flask, render_template, request, redirect, url_for, session, send_file
+from flask import Flask, render_template, request, redirect, url_for, session, send_file, abort
 from plot_generator import plot_to_base64, generate_plot1, generate_plot2, generate_plot3, generate_plot4, generate_plot5, generate_plot6, generate_plot7, generate_plot8
 import plot_generator
 from matplotlib.backends.backend_pdf import PdfPages
@@ -25,7 +25,7 @@ from matplotlib.backends.backend_pdf import PdfPages
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import UserMixin, login_user, LoginManager, login_required, logout_user, current_user
 from flask_bcrypt import Bcrypt
-from flask_admin import Admin
+from flask_admin import Admin, AdminIndexView
 from flask_admin.contrib.sqla import ModelView
 from flask_login import login_required, current_user
 
@@ -33,7 +33,31 @@ from flask_login import login_required, current_user
 
 
 app = Flask(__name__)
-app.secret_key = 'some_key' # In Produktion bitte ändern!
+
+
+def _load_secret_key():
+    """Signiert die Login-Cookies. Muss geheim bleiben und darf nie im Code stehen.
+
+    Produktion: Umgebungsvariable SECRET_KEY setzen (z. B. in Cloud Run).
+    Lokal: Fallback auf instance/.secret_key, wird beim ersten Start zufällig erzeugt (gitignored).
+    """
+    key = os.environ.get('SECRET_KEY')
+    if key:
+        return key
+    import secrets
+    os.makedirs(app.instance_path, exist_ok=True)
+    key_file = os.path.join(app.instance_path, '.secret_key')
+    if not os.path.exists(key_file):
+        with open(key_file, 'w') as f:
+            f.write(secrets.token_hex(32))
+        os.chmod(key_file, 0o600)
+    app.logger.warning("SECRET_KEY ist nicht gesetzt – nutze lokalen Schlüssel aus %s. "
+                       "In Produktion bitte die Umgebungsvariable SECRET_KEY setzen.", key_file)
+    with open(key_file) as f:
+        return f.read().strip()
+
+
+app.secret_key = _load_secret_key()
 
 # --- 1. DATENBANK & SECURITY KONFIGURATION ---
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///database.db'
@@ -96,6 +120,11 @@ class Customer(db.Model):
 
     # Link to the User so we can do current_user.customers
     user = db.relationship('User', backref=db.backref('customers', lazy=True))
+
+
+# Tabellen anlegen, falls die Datenbank neu/leer ist (auch unter gunicorn, nicht nur bei `python app.py`)
+with app.app_context():
+    db.create_all()
 
 
 # User Loader für Flask-Login
@@ -212,8 +241,31 @@ def delete_customer(customer_id):
 
 # --- 4. ADMIN DASHBOARD (Muss NACH dem User Model stehen) ---
 # Falls 'template_mode' Fehler wirft, entferne ", template_mode='bootstrap3'"
-admin = Admin(app, name='Mein Dashboard')#, template_mode='bootstrap3')
-admin.add_view(ModelView(User, db.session))
+class AdminOnlyMixin:
+    """Flask-Admin-Seiten nur für eingeloggte Admins."""
+    def is_accessible(self):
+        return current_user.is_authenticated and current_user.is_admin
+
+    def inaccessible_callback(self, name, **kwargs):
+        if not current_user.is_authenticated:
+            return redirect(url_for('login', next=request.url))
+        abort(403)
+
+
+class SecureAdminIndexView(AdminOnlyMixin, AdminIndexView):
+    pass
+
+
+class UserAdminView(AdminOnlyMixin, ModelView):
+    can_create = False                      # Nutzer entstehen über /register (mit Passwort-Hash)
+    column_exclude_list = ['password']
+    column_details_exclude_list = ['password']
+    form_excluded_columns = ['password', 'customers']
+    column_searchable_list = ['email']
+
+
+admin = Admin(app, name='Mein Dashboard', index_view=SecureAdminIndexView())
+admin.add_view(UserAdminView(User, db.session))
 
 # --- 5. AUTH ROUTES (LOGIN / REGISTER / LOGOUT) ---
 
@@ -373,87 +425,16 @@ def generate_summary_text(median_final_wealth, median_final_wealth_after_taxes,
         f"   which in today's Purchasing Power accounts for : €<strong>{median_final_wealth_today_s_power_before_taxes:,.0f}</strong><br>"
         f"   - Median Final Wealth after Tax (Today's Purchasing Power): €<strong>{median_final_wealth_after_taxes:,.0f} ({median_final_wealth_today_s_power:,.0f}</strong>)<br><br>"
         f"📈 <strong>Risk Assessment:</strong><br>"
-        #f"   - The probability of your cash account reaching zero by the end of the simulation is <strong>{prob_zero_cash_final:.1%}</strong>.<br><br>" # Updated this line
+        f"   - In <strong>{prob_zero_cash_final:.1%}</strong> of all simulated market paths the money runs out (cash account reaches zero) at some point.<br>"
         f"   - With <strong>90% certainty</strong>, you will reach a wealth of at least <strong>€{percentile_90_wealth:,.0f}</strong>.<br><br>" # New line
         f"This simulation provides a robust outlook on your financial future under various market conditions, adjusted for inflation and potential tax implications."
     )
     return summary
 
-def generate_pdf_report(
-    output_buffer,
-    simulation_summary_html,
-    t, median_cash, median_port, p5_total, p80_total, median_total, threshold_cash, plot_params_text,
-    cum_first_person, cum_second_person, cum_expense, cum_income, cum_net, text_plot_2_params,
-    df,
-    total_paths, median_final_wealth, percentile_5, percentile_90_wealth, end_date_str,
-    prob_below_threshold, prob_zero_cash
-):
-    with PdfPages(output_buffer) as pdf:
-        # Add a title page
-        fig_title = plt.figure(figsize=(8.27, 11.69), dpi=300) # A4 size
-        ax_title = fig_title.add_subplot(111)
-        ax_title.text(0.5, 0.7, 'Financial Simulation Report',
-                      horizontalalignment='center',
-                      verticalalignment='center',
-                      fontsize=24,
-                      fontweight='bold',
-                      transform=ax_title.transAxes)
-        ax_title.text(0.5, 0.5, f'Generated on: {datetime.now().strftime("%Y-%m-%d %H:%M")}',
-                      horizontalalignment='center',
-                      verticalalignment='center',
-                      fontsize=14,
-                      transform=ax_title.transAxes)
-        ax_title.axis('off')
-        pdf.savefig(fig_title, bbox_inches='tight')
-        plt.close(fig_title)
-
-        # Add the simulation summary (as plain text or a simplified HTML rendering)
-        # For full HTML rendering with styles, you'd need a more advanced PDF library.
-        # Here, we'll try to convert basic HTML to text for simplicity.
-        summary_text = simulation_summary_html.replace('<br>', '\n').replace('<strong>', '').replace('</strong>', '')
-        fig_summary = plt.figure(figsize=(8.27, 11.69), dpi=300) # A4 size
-        ax_summary = fig_summary.add_subplot(111)
-        ax_summary.text(0.05, 0.95, "Simulation Summary:",
-                        horizontalalignment='left', verticalalignment='top',
-                        fontsize=16, fontweight='bold', transform=ax_summary.transAxes)
-        ax_summary.text(0.05, 0.90, summary_text,
-                        horizontalalignment='left', verticalalignment='top',
-                        fontsize=10, wrap=True, transform=ax_summary.transAxes)
-        ax_summary.axis('off')
-        pdf.savefig(fig_summary, bbox_inches='tight')
-        plt.close(fig_summary)
-
-        # Generate and add plots from the plot_generator module
-        figures_to_pdf = {}
-
-        # Plot 1: Key Financial Trajectories with 5–80%ile Shading
-        figures_to_pdf['plot1'] = plot_generator.generate_plot1(t, median_cash, median_port, p5_total, p80_total, median_total, threshold_cash, plot_params_text)
-
-        # Plot 2: Cumulative Cash Components Over Time
-        figures_to_pdf['plot2'] = plot_generator.generate_plot2(t, cum_first_person, cum_second_person, cum_expense, cum_income, cum_net, threshold_cash, text_plot_2_params)
-
-        # Plot 3: Monthly Cash Flow Components Over Time
-        figures_to_pdf['plot3'] = plot_generator.generate_plot3(df)
-
-        # Plot 4: Histogram of Final Total Wealth
-        figures_to_pdf['plot4'] = plot_generator.generate_plot4(total_paths, median_final_wealth, percentile_5, end_date_str)
-
-        # Plot 5: Probability of Cash Account Reaching Critical Levels Over Time
-        figures_to_pdf['plot5'] = plot_generator.generate_plot5(t, prob_below_threshold, prob_zero_cash, threshold_cash)
-
-        # Plot 6: Median Total Wealth Breakdown: Cash vs. Portfolio
-        figures_to_pdf['plot6'] = plot_generator.generate_plot6(t, median_cash, median_port, median_total)
-
-        # Plot 7: Annual Net Cash Flow
-        figures_to_pdf['plot7'] = plot_generator.generate_plot7(df)
-
-        # Plot 8: Cumulative Distribution of Final Total Wealth
-        figures_to_pdf['plot8'] = plot_generator.generate_plot8(total_paths, median_final_wealth, percentile_5, percentile_90_wealth, end_date_str)
-
-        # Add all generated figures to the PDF
-        for fig_key in sorted(figures_to_pdf.keys()): # Ensure plots are added in order
-            pdf.savefig(figures_to_pdf[fig_key], bbox_inches='tight')
-            plt.close(figures_to_pdf[fig_key]) # Close the f
+def generate_pdf_report(output_buffer, simulation_results):
+    """Erzeugt den PDF-Bericht im Behrens & Behrens Dark-Style (siehe simulator_app/pdf_report.py)."""
+    from simulator_app.pdf_report import build_pdf_report
+    build_pdf_report(output_buffer, simulation_results)
 
 
 
@@ -521,9 +502,11 @@ def run():
     and displays results.
     """
     customer_id = request.form.get('customer_id')
+    client_name = None
     if customer_id:
         customer = Customer.query.get(customer_id)
         if customer and customer.user_id == current_user.id:
+            client_name = f"{customer.first_name} {customer.last_name}"
             # Dump the entire form data into the database as JSON
             # We convert the ImmutableMultiDict to a regular dict
             form_data = request.form.to_dict()
@@ -595,11 +578,12 @@ def run():
         median_final_wealth_today_s_power = median_final_wealth_after_taxes / total_inflation_factor
         median_final_wealth_today_s_power_before_taxes = median_final_wealth / total_inflation_factor
         prob_zero_cash_final = prob_zero_cash[-1]
+        prob_ruin_any = float((cash_paths[:, 1:] <= 0).any(axis=1).mean())
         percentile_90_wealth = np.percentile(total_paths[:, -1], 10)
         simulation_summary = generate_summary_text(
             median_final_wealth, median_final_wealth_after_taxes, 
             median_final_wealth_today_s_power_before_taxes, median_final_wealth_today_s_power,
-            prob_zero_cash_final,
+            prob_ruin_any,
             start_date_str, end_date_str, selected_market_index, inflation_rate, percentile_90_wealth
         )
 
@@ -649,6 +633,8 @@ def run():
             'median_final_wealth_today_s_power': median_final_wealth_today_s_power,
             'median_final_wealth_today_s_power_before_taxes': median_final_wealth_today_s_power_before_taxes,
             'prob_zero_cash_final': prob_zero_cash_final,
+            'prob_ruin_any': prob_ruin_any,
+            'client_name': client_name,
             'percentile_90_wealth': percentile_90_wealth,
             'simulation_summary_html': simulation_summary, # Store the HTML summary directly
             'plot_params_text': plot_params_text,
@@ -724,6 +710,7 @@ def run():
 
 
 @app.route('/simulator/download_report', methods=['GET'])
+@login_required
 def download_report():
     """
     Initiates the download of a PDF report based on the last simulation results
@@ -743,52 +730,7 @@ def download_report():
         with open(temp_file_path, 'r') as f:
             simulation_results = json.load(f)
 
-        # Reconstruct data from loaded JSON into NumPy arrays and Pandas DataFrames
-        t = np.array(simulation_results['t'])
-        median_total = np.array(simulation_results['median_total'])
-        df = pd.DataFrame(simulation_results['df_data'])
-        # IMPORTANT: Reconstruct the datetime index for the DataFrame
-        df.index = pd.to_datetime(simulation_results['df_index_dates'])
-
-        p5_total = np.array(simulation_results['p5_total'])
-        p80_total = np.array(simulation_results['p80_total'])
-        prob_below_threshold = np.array(simulation_results['prob_below_threshold'])
-        prob_zero_cash = np.array(simulation_results['prob_zero_cash'])
-        cum_income = np.array(simulation_results['cum_income'])
-        cum_expense = np.array(simulation_results['cum_expense'])
-        cum_net = np.array(simulation_results['cum_net'])
-        cum_first_person = np.array(simulation_results['cum_first_person'])
-        cum_second_person = np.array(simulation_results['cum_second_person'])
-        median_cash = np.array(simulation_results['median_cash'])
-        median_port = np.array(simulation_results['median_port'])
-        total_paths = np.array(simulation_results['total_paths'])
-        cum_large_payments = np.array(simulation_results['cum_large_payments'])
-
-        # Retrieve direct values for summary and plot text
-        median_final_wealth = simulation_results['median_final_wealth']
-        median_final_wealth_after_taxes = simulation_results['median_final_wealth_after_taxes']
-        median_final_wealth_today_s_power = simulation_results['median_final_wealth_today_s_power']
-        median_final_wealth_today_s_power_before_taxes = simulation_results['median_final_wealth_today_s_power_before_taxes']
-        prob_zero_cash_final = simulation_results['prob_zero_cash_final']
-        percentile_90_wealth = simulation_results['percentile_90_wealth']
-        simulation_summary_html = simulation_results['simulation_summary_html'] # Use the pre-generated HTML summary
-        plot_params_text = simulation_results['plot_params_text']
-        text_plot_2_params = simulation_results['text_plot_2_params']
-        threshold_cash = simulation_results['threshold_cash']
-        percentile_5 = simulation_results['percentile_5']
-        start_date_str = simulation_results['start_date_str'] # Needed for date recreation if used in plots
-        end_date_str = simulation_results['end_date_str'] # Needed for plot titles
-
-        # Call the refactored PDF generation function
-        generate_pdf_report(
-            pdf_output_buffer,
-            simulation_summary_html,
-            t, median_cash, median_port, p5_total, p80_total, median_total, threshold_cash, plot_params_text,
-            cum_first_person, cum_second_person, cum_expense, cum_income, cum_net, text_plot_2_params,
-            df,
-            total_paths, median_final_wealth, percentile_5, percentile_90_wealth, end_date_str,
-            prob_below_threshold, prob_zero_cash
-        )
+        generate_pdf_report(pdf_output_buffer, simulation_results)
         pdf_output_buffer.seek(0) # Rewind the buffer to the beginning for sending
 
         # Send the file to the user

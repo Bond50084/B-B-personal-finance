@@ -104,6 +104,20 @@ class Settings:
     scraper_delay_seconds: float = float(_env("SCRAPER_DELAY_SECONDS", "2.0"))
     scraper_timeout_seconds: float = float(_env("SCRAPER_TIMEOUT_SECONDS", "20"))
 
+    # --- EU source (sources/eu_portal.py) ----------------------------------------
+    # Only calls whose identifier prefix is in this list are ingested; they are
+    # the direct-management EU programmes a company client can realistically
+    # pursue. Empty value (EU_PROGRAMME_WHITELIST="") disables the filter.
+    # Note: EIC calls carry the HORIZON prefix; "EIC" is kept as a safeguard.
+    eu_programme_whitelist: tuple[str, ...] = tuple(
+        token.strip().upper()
+        for token in _env(
+            "EU_PROGRAMME_WHITELIST",
+            "HORIZON,EIC,DIGITAL,LIFE,CEF,EDF,INNOVFUND,SMP,EMFAF",
+        ).split(",")
+        if token.strip()
+    )
+
     def ensure_directories(self) -> None:
         """Create all writable directories the app needs."""
         for path in (self.data_dir, self.storage_dir, self.chroma_dir, self.reports_dir):

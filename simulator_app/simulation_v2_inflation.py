@@ -38,7 +38,12 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
         monthly_returns = (1 + annual_returns)**(1/12) - 1
 
         # BUILD MONTHLY CASH-FLOW DF
-        df = pd.DataFrame(index=pd.date_range(start_date, end_date, freq='M'))
+        # 'ME' (month end) seit pandas 2.2; 'M' wurde in pandas 3 entfernt.
+        try:
+            month_index = pd.date_range(start_date, end_date, freq='ME')
+        except ValueError:
+            month_index = pd.date_range(start_date, end_date, freq='M')
+        df = pd.DataFrame(index=month_index)
         '''
         # Initialize original fixed expenses
         original_fixed_expenses = {}
@@ -90,10 +95,12 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
 
         # Add large payments/withdrawals (these are assumed to be in today's terms and not inflated)
         df['large_payments'] = 0.0
-        if large_payment1_val != 0:
-            df.loc[pd.to_datetime(large_payment1_date).to_period('M').to_timestamp('M'), 'large_payments'] += large_payment1_val
-        if large_payment2_val != 0:
-            df.loc[pd.to_datetime(large_payment2_date).to_period('M').to_timestamp('M'), 'large_payments'] += large_payment2_val
+        for lp_val, lp_date in ((large_payment1_val, large_payment1_date),
+                                (large_payment2_val, large_payment2_date)):
+            if lp_val != 0 and lp_date:
+                d = pd.to_datetime(lp_date)
+                in_month = (df.index.year == d.year) & (df.index.month == d.month)
+                df.loc[in_month, 'large_payments'] += lp_val
 
         df['net_cash']     = df['income'] - df['expenses'] + df['large_payments']
         
@@ -119,6 +126,21 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
         cash_below_threshold_count = np.zeros(months + 1)
         cash_zero_count = np.zeros(months + 1)
 
+        income_arr = df['income'].to_numpy()
+        expense_arr = df['expenses'].to_numpy()
+        large_arr = df['large_payments'].to_numpy()
+
+        def sell_from_portfolio(port_value, cost_basis, needed_net):
+            """Verkauft Depotanteile, um `needed_net` (nach Abgeltungsteuer) zu erlösen.
+            Reicht das Depot nicht, wird alles verkauft. Gibt (Depot, Einstand, Nettoerlös) zurück."""
+            if port_value <= 0 or needed_net <= 0:
+                return port_value, cost_basis, 0.0
+            gain_ratio = max(port_value - cost_basis, 0.0) / port_value
+            net_per_euro = 1 - gain_ratio * capital_gains_tax_rate
+            gross = min(needed_net / net_per_euro, port_value)
+            fraction_sold = gross / port_value
+            return port_value - gross, cost_basis * (1 - fraction_sold), gross * net_per_euro
+
         for sim in range(n_sims):
             cash  = np.zeros(months+1)
             port  = np.zeros(months+1)
@@ -127,65 +149,22 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
             for t_idx in range(1, months+1):
                 r = np.random.choice(monthly_returns, p=probs)
                 port[t_idx] = port[t_idx-1] * (1 + r)
-                
-                current_net_cash_flow_without_large_payment = df['income'].iloc[t_idx-1] - df['expenses'].iloc[t_idx-1]
-                large_payment_val = df['large_payments'].iloc[t_idx-1]
+                cash[t_idx] = cash[t_idx-1] + income_arr[t_idx-1] - expense_arr[t_idx-1]
 
-                if large_payment_val < 0:
-                    cash[t_idx] = cash[t_idx-1] + current_net_cash_flow_without_large_payment + large_payment_val
-                    if cash[t_idx] < threshold_cash:
-                        shortfall = threshold_cash - cash[t_idx]
-                        unrealized_gain = port[t_idx] - cost_basis_for_sim
-                        #port[t_idx] -= shortfall
-                        #cash[t_idx] = threshold_cash
-                        if unrealized_gain > 0:
-                            # Calculate the total amount to sell to cover the shortfall AND the resulting tax.
-                            # This formula solves for the gross withdrawal needed.
-                            # Let W=Withdrawal, S=Shortfall, G=Gain_Ratio, T=Tax_Rate. We need: W - (W*G)*T = S => W = S / (1 - G*T)
-                            gain_ratio = unrealized_gain / port[t_idx]
-                            gross_withdrawal_amount = shortfall / (1 - gain_ratio * capital_gains_tax_rate)
-                            
-                            # Reduce the portfolio by the gross withdrawal amount
-                            port[t_idx] -= gross_withdrawal_amount
-                            
-                            # Reduce the cost basis proportionally to the fraction of the portfolio sold
-                            fraction_sold = gross_withdrawal_amount / (port[t_idx] + gross_withdrawal_amount) # portfolio value before selling
-                            cost_basis_for_sim -= cost_basis_for_sim * fraction_sold
-                        else: # No gains, so no tax on withdrawal
-                            port[t_idx] -= shortfall    
-                        
-                elif large_payment_val > 0:
-                    cash[t_idx] = cash[t_idx-1] + current_net_cash_flow_without_large_payment
+                large_payment_val = large_arr[t_idx-1]
+                if large_payment_val < 0:      # Entnahme geht vom Konto ab
+                    cash[t_idx] += large_payment_val
+                elif large_payment_val > 0:    # Zufluss wird investiert
                     port[t_idx] += large_payment_val
                     cost_basis_for_sim += large_payment_val
-                else:
-                    cash[t_idx] = cash[t_idx-1] + current_net_cash_flow_without_large_payment
-                if large_payment_val >= 0 and cash[t_idx] < threshold_cash:
-                    shortfall = threshold_cash - cash[t_idx]
 
-                    # --- START: NEW TAX LOGIC ---
-                    unrealized_gain = port[t_idx] - cost_basis_for_sim
-
-                    # Only apply tax if there is an unrealized gain in the portfolio
-                    if unrealized_gain > 0:
-                        # Calculate the total amount to sell to cover the shortfall AND the resulting tax.
-                        gain_ratio = unrealized_gain / port[t_idx]
-                        gross_withdrawal_amount = shortfall / (1 - gain_ratio * capital_gains_tax_rate)
-                        
-                        # Reduce the portfolio by the gross withdrawal amount
-                        port[t_idx] -= gross_withdrawal_amount
-                        
-                        # Reduce the cost basis proportionally to the fraction of the portfolio sold
-                        fraction_sold = gross_withdrawal_amount / (port[t_idx] + gross_withdrawal_amount) # portfolio value before selling
-                        cost_basis_for_sim -= cost_basis_for_sim * fraction_sold
-                    
-                    else: # No gains, so no tax on withdrawal
-                        port[t_idx] -= shortfall
-                    # --- END: NEW TAX LOGIC ---
-
-                    cash[t_idx] = threshold_cash # Top up cash to the threshold amount
-
+                # Reserve aus dem Depot auffüllen – aber nur, soweit das Depot reicht.
                 if cash[t_idx] < threshold_cash:
+                    port[t_idx], cost_basis_for_sim, proceeds = sell_from_portfolio(
+                        port[t_idx], cost_basis_for_sim, threshold_cash - cash[t_idx])
+                    cash[t_idx] += proceeds
+
+                if cash[t_idx] < threshold_cash - 1e-6:
                     cash_below_threshold_count[t_idx] += 1
                 if cash[t_idx] <= 0:
                     cash_zero_count[t_idx] += 1
