@@ -1,0 +1,5 @@
+# Dateien, die beim Deploy (gcloud run deploy --source) NICHT hochgeladen werden
+.gcloudignore
+.git
+.gitignore
+#!include:.gitignore

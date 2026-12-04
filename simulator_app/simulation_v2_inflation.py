@@ -119,7 +119,7 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
         initial_port    = initial_cash * invest_frac
         initial_cash_ac = initial_cash * (1 - invest_frac)
 
-        n_sims = 200
+        n_sims = 500  # mehr Läufe = stabilere Perzentile / Risiko-Wahrscheinlichkeiten
         cash_paths  = np.zeros((n_sims, months+1))
         port_paths  = np.zeros((n_sims, months+1))
         total_paths = np.zeros((n_sims, months+1))
@@ -146,9 +146,9 @@ def run_simulation(start_date_str, end_date_str, initial_cash, invest_frac, thre
             port  = np.zeros(months+1)
             cash[0], port[0] = initial_cash_ac, initial_port
             cost_basis_for_sim = initial_port
+            sim_returns = np.random.choice(monthly_returns, size=months, p=probs)  # alle Monate auf einmal ziehen (schneller)
             for t_idx in range(1, months+1):
-                r = np.random.choice(monthly_returns, p=probs)
-                port[t_idx] = port[t_idx-1] * (1 + r)
+                port[t_idx] = port[t_idx-1] * (1 + sim_returns[t_idx-1])
                 cash[t_idx] = cash[t_idx-1] + income_arr[t_idx-1] - expense_arr[t_idx-1]
 
                 large_payment_val = large_arr[t_idx-1]

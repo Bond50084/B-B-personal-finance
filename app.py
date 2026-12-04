@@ -670,8 +670,7 @@ def run():
             'cum_second_person': cum_second_person.tolist(),
             'median_cash': median_cash.tolist(),
             'median_port': median_port.tolist(),
-            'cash_paths': cash_paths.tolist(),
-            'port_paths': port_paths.tolist(),
+            # cash_paths/port_paths werden fürs PDF nicht gebraucht – nicht speichern (spart Speicher in /tmp)
             'total_paths': total_paths.tolist(),
             'cum_large_payments': cum_large_payments.tolist(),
             'start_date_str': start_date_str, # Store original parameters
