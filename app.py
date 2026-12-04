@@ -60,7 +60,7 @@ def _load_secret_key():
 app.secret_key = _load_secret_key()
 
 # --- 1. DATENBANK & SECURITY KONFIGURATION ---
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///database.db'
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///database.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 db = SQLAlchemy(app)
 bcrypt = Bcrypt(app)
@@ -127,6 +127,57 @@ with app.app_context():
     db.create_all()
 
 
+def _sync_fixed_users():
+    """Legt feste Konten aus der Umgebungsvariable APP_USERS an bzw. aktualisiert sie.
+
+    Hintergrund: Auf Cloud Run startet die SQLite-Datenbank bei jedem Neustart leer.
+    Über APP_USERS existieren diese Konten trotzdem immer (mit Lizenz).
+
+    Format (Einträge durch ';' getrennt, Felder durch '|'):
+        email|bcrypt-hash[|admin];email2|bcrypt-hash2
+    Den Eintrag erzeugt `python3 make_user_entry.py` – das Passwort steht nirgends im Klartext.
+    """
+    raw = os.environ.get('APP_USERS', '').strip()
+    if not raw:
+        return
+    for entry in filter(None, (e.strip() for e in raw.split(';'))):
+        parts = [p.strip() for p in entry.split('|')]
+        if len(parts) < 2 or '@' not in parts[0] or not parts[1].startswith('$2'):
+            app.logger.warning("APP_USERS: ungültiger Eintrag übersprungen (%s…)", parts[0][:3])
+            continue
+        email, pw_hash = parts[0].lower(), parts[1]
+        is_admin = len(parts) > 2 and parts[2].lower() == 'admin'
+        try:
+            user = User.query.filter(db.func.lower(User.email) == email).first()
+            if user is None:
+                user = User(email=email, password=pw_hash)
+                db.session.add(user)
+            user.password = pw_hash
+            user.has_license = True
+            user.is_admin = is_admin or bool(user.is_admin)
+            db.session.commit()
+        except Exception as exc:          # z. B. zwei Worker legen gleichzeitig an
+            db.session.rollback()
+            app.logger.warning("APP_USERS: Konto %s… nicht angelegt: %s", email[:3], exc)
+
+
+with app.app_context():
+    _sync_fixed_users()
+
+
+def license_required(view):
+    """Nur eingeloggte Nutzer mit Lizenz (oder Admins) dürfen den Simulator nutzen."""
+    from functools import wraps
+
+    @wraps(view)
+    @login_required
+    def wrapped(*args, **kwargs):
+        if not (current_user.has_license or current_user.is_admin):
+            return "Bitte kaufen Sie erst eine Lizenz!", 403
+        return view(*args, **kwargs)
+    return wrapped
+
+
 # User Loader für Flask-Login
 @login_manager.user_loader
 def load_user(user_id):
@@ -141,7 +192,7 @@ def user_home():
 # --- NEW ROUTES FOR CLIENT MANAGEMENT ---
 
 @app.route('/add-customer', methods=['GET', 'POST'])
-@login_required
+@license_required
 def add_customer():
     if request.method == 'POST':
         first_name = request.form.get('first_name')
@@ -207,7 +258,7 @@ def admin_download_programs():
 
 
 @app.route('/customer/<int:customer_id>', methods=['GET', 'POST'])
-@login_required
+@license_required
 def customer_simulation(customer_id):
     customer = Customer.query.get_or_404(customer_id)
     
@@ -275,7 +326,7 @@ def login():
         email = request.form.get('email')
         password = request.form.get('password')
         
-        user = User.query.filter_by(email=email).first()
+        user = User.query.filter(db.func.lower(User.email) == (email or '').strip().lower()).first()
         
         # Prüfen ob User existiert UND Passwort stimmt
         if user and bcrypt.check_password_hash(user.password, password):
@@ -289,9 +340,13 @@ def login():
 @app.route('/register', methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
-        
+        email = (request.form.get('email') or '').strip().lower()
+        password = request.form.get('password') or ''
+        if not email or not password:
+            return "Bitte E-Mail und Passwort angeben.", 400
+        if User.query.filter(db.func.lower(User.email) == email).first():
+            return "Für diese E-Mail gibt es bereits ein Konto. Bitte einloggen.", 409
+
         # Passwort hashen (verschlüsseln)
         hashed_password = bcrypt.generate_password_hash(password).decode('utf-8')
         
@@ -452,12 +507,8 @@ def main_index():
     return render_template('main_index.html', active_page='products')
 
 @app.route('/simulator')
-@login_required  # <--- DIESER BEFEHL SCHÜTZT DIE SEITE!
+@license_required
 def simulator_index():
-    # Check: Hat der User auch bezahlt?
-    if not current_user.has_license:
-        return "Bitte kaufen Sie erst eine Lizenz!", 403
-        
     return render_template('simulator_parameters.html', active_page='simulator')
 
 
@@ -471,7 +522,7 @@ def simulator_documentation():
     return render_template('documentation.html', active_page='documentation') # You'll need to create documentation.html
 
 @app.route('/simulator/save', methods=['POST'])
-@login_required
+@license_required
 def save_customer_data():
     customer_id = request.form.get('customer_id')
     
@@ -495,7 +546,7 @@ def save_customer_data():
 
 
 @app.route('/simulator/run', methods=['POST'])
-@login_required
+@license_required
 def run():
     """
     Handles the simulation request, runs the simulation, generates plots,
@@ -710,7 +761,7 @@ def run():
 
 
 @app.route('/simulator/download_report', methods=['GET'])
-@login_required
+@license_required
 def download_report():
     """
     Initiates the download of a PDF report based on the last simulation results
